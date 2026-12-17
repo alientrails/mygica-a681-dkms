@@ -1,3 +1,5 @@
+<p align="center"><a href="PROGRESS.md"><img src=".github/progress.svg" alt="Project progress: 77%" width="620"></a></p>
+
 # MyGica / Geniatech A681 DKMS driver
 
 This package targets only USB ID `1f4d:a681`, the CY7C68013/MN88436/MxL603
