@@ -1246,6 +1246,8 @@ struct mndmd_state
 
 	struct dvb_frontend frontend;
 
+	/* stands in for the real adapter once the device is gone */
+	struct dvb_adapter orphan;
 };
 
 DMD_PARAMETER_t param;
@@ -3225,6 +3227,25 @@ struct dvb_frontend* mndmd_attach(struct mndmd_config* config,
 }
 
 EXPORT_SYMBOL_GPL(mndmd_attach);
+
+void mndmd_orphan(struct dvb_frontend *fe)
+{
+	struct mndmd_state *state = fe->demodulator_priv;
+	struct dvb_adapter *orphan = &state->orphan;
+
+	orphan->num = fe->dvb->num;
+	orphan->name = "unplugged";
+	orphan->module = THIS_MODULE;
+	INIT_LIST_HEAD(&orphan->list_head);
+	INIT_LIST_HEAD(&orphan->device_list);
+	mutex_init(&orphan->mfe_lock);
+#ifdef CONFIG_MEDIA_CONTROLLER_DVB
+	mutex_init(&orphan->mdev_lock);
+#endif
+
+	/* an application may be closing the frontend right now */
+	smp_store_release(&fe->dvb, orphan);
+}
 MODULE_DESCRIPTION("mn88436 qamb atsc demodulator driver");
 MODULE_AUTHOR("Georg Acher, Bob Liu, Igor liplianin");
 MODULE_LICENSE("GPL");

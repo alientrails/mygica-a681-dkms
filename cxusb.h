@@ -47,6 +47,8 @@ struct cxusb_state {
 
 	/* the frontend was in use when the system went to sleep */
 	bool fe_suspended;
+	/* reference held while the device is being removed */
+	struct dvb_frontend *unplugged_fe;
 };
 
 #endif

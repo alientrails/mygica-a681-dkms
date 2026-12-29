@@ -24,6 +24,7 @@
 #include <linux/delay.h>
 #include <linux/device.h>
 #include <linux/kernel.h>
+#include <linux/kref.h>
 #include <linux/slab.h>
 #include <linux/string.h>
 #include <linux/vmalloc.h>
@@ -1274,11 +1275,56 @@ static int cxusb_probe(struct usb_interface *intf,
 				   THIS_MODULE, NULL, adapter_nr) ? -ENODEV : 0;
 }
 
+/*
+ * An application may still have the frontend device node open after the tuner
+ * has been unplugged.  The frontend itself is reference counted and survives,
+ * but it points at the struct dvb_adapter embedded in struct dvb_usb_device,
+ * which dvb_usb_exit() frees right after calling this function.  Closing the
+ * node would then lock a mutex in freed memory.
+ *
+ * Point such a frontend at an adapter of its own.  Waiting for the application
+ * to close the node instead would block the USB hub worker for as long as the
+ * application likes.
+ *
+ * This is about the frontend node only.  dvb-core itself still waits for the
+ * demux and dvr nodes to be closed before it gets here.
+ */
+static void cxusb_mygica_a681_priv_destroy(struct dvb_usb_device *d)
+{
+	struct cxusb_state *st = d->priv;
+	struct dvb_frontend *fe = st->unplugged_fe;
+	int i;
+
+	if (!fe)
+		return;
+	st->unplugged_fe = NULL;
+
+	mndmd_orphan(fe);
+
+	/*
+	 * A close that was already running may still be using the old adapter.
+	 * It drops its reference when it is done, so give it time to finish.
+	 * Our own reference is the last one if nobody has the node open.
+	 */
+	for (i = 0; i < 20 && kref_read(&fe->refcount) > 1; i++)
+		msleep(50);
+
+	/* drop the reference taken in cxusb_disconnect() */
+	dvb_frontend_detach(fe);
+}
+
 static void cxusb_disconnect(struct usb_interface *intf)
 {
 	struct dvb_usb_device *d = usb_get_intfdata(intf);
 	struct cxusb_state *st = d->priv;
+	struct dvb_usb_adapter *adap = &d->adapter[0];
 	struct i2c_client *client;
+
+	/* keep the frontend for cxusb_mygica_a681_priv_destroy() */
+	if (adap->num_frontends_initialized > 0) {
+		st->unplugged_fe = adap->fe_adap[0].fe;
+		kref_get(&st->unplugged_fe->refcount);
+	}
 
 	/* remove I2C client for tuner */
 	client = st->i2c_client_tuner;
@@ -1958,6 +2004,7 @@ static struct dvb_usb_device_properties cxusb_mygica_a681_properties = {
 	.usb_ctrl         = CYPRESS_FX2,
 
 	.size_of_priv     = sizeof(struct cxusb_state),
+	.priv_destroy     = cxusb_mygica_a681_priv_destroy,
 
 	.num_adapters = 1,
 	.adapter = {

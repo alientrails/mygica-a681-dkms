@@ -15,6 +15,11 @@ struct mndmd_config {
 extern struct dvb_frontend* mndmd_attach(
 	struct mndmd_config* config,
 	struct i2c_adapter* i2c);
+/*
+ * Give the frontend an adapter of its own.  Call this after the frontend has
+ * been unregistered and before the adapter it was registered on is freed.
+ */
+extern void mndmd_orphan(struct dvb_frontend *fe);
 #else
 static inline struct dvb_frontend* mndmd_attach(
 	struct mndmd_config* config,
@@ -22,6 +27,9 @@ static inline struct dvb_frontend* mndmd_attach(
 {
 	printk(KERN_WARNING "%s: driver disabled by Kconfig\n", __func__);
 	return NULL;
+}
+static inline void mndmd_orphan(struct dvb_frontend *fe)
+{
 }
 #endif
 
