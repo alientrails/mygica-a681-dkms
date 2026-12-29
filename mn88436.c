@@ -1304,7 +1304,7 @@ DMD_ERROR_t DMD_I2C_Read(struct dvb_frontend* fe,DMD_u8_t	slvadr , DMD_u8_t adr 
 					 adr, ret);
 
 	
-		return DMD_E_OK;
+		return (ret != 2) ? DMD_E_ERROR : DMD_E_OK;
 }
 
 
@@ -2331,14 +2331,9 @@ MXL_STATUS MxLWare603_API_ReqTunerRxPower(struct dvb_frontend *fe, SINT16* rxPwr
 		status |= MxLWare603_OEM_ReadRegister(fe, RFPIN_RB_HIGH_REG, &regData);
 		tmpData |= (regData & 0x03) << 8;
 
-		// Fractional last 2 bits
-		*rxPwrPtr = (tmpData & 0x01FF) * 25;  //100 times dBm
-
-		if (tmpData & 0x02) *rxPwrPtr += 50;;
-		if (tmpData & 0x01) *rxPwrPtr += 25;
+		// Signed 10 bit value in steps of 0.25 dB, returned as 100 times dBm
+		*rxPwrPtr = (tmpData & 0x01FF) * 25;
 		if (tmpData & 0x0200) *rxPwrPtr -= 128*100;
-
-		printk(" Rx power = %d times of 0.01dBm \n", *rxPwrPtr);
 	}
 	else
 		status = MXL_INVALID_PARAMETER;
@@ -2988,72 +2983,92 @@ static int DMD_get_parameters(struct dvb_frontend* fe,
 	return 0;
 }
 
+/* Read a big endian 16 bit value from two consecutive user bank registers */
+static int mndmd_read_usr16(struct dvb_frontend *fe, u8 reg, u32 *val)
+{
+	DMD_u8_t hi, lo;
+
+	if (DMD_I2C_Read(fe, DMD_BANK_USR(0), reg, &hi) != DMD_E_OK ||
+	    DMD_I2C_Read(fe, DMD_BANK_USR(0), reg + 1, &lo) != DMD_E_OK)
+		return -EREMOTEIO;
+
+	*val = hi << 8 | lo;
+	return 0;
+}
+
+/*
+ * Carrier to noise ratio in units of 0.001 dB, or a negative value if the
+ * registers hold nothing usable.  log10_easy() returns 1000 * log10(), which
+ * makes a unit of 0.01 dB for power ratios.
+ */
+static s32 mndmd_calc_cnr(bool vsb, u32 x, u32 y)
+{
+	s32 val;
+
+	if (y == 0)
+		return -1;
+
+	if (vsb) {
+		val = 4634 - (s32)log10_easy(y);	/* after EQ */
+	} else {
+		if (8 * x < y)
+			return x ? 0 : -1;
+		val = log10_easy(8 * x / y);
+	}
+
+	return max(val, 0) * 10;
+}
+
+/* Map a value in 0.001 dB to 0..65535 for the DVBv3 ioctls */
+static u16 mndmd_scale(s64 val, s32 min, s32 max)
+{
+	s32 v = clamp_t(s64, val, min, max) - min;
+
+	return (u32)v / 10 * 65535 / ((u32)(max - min) / 10);
+}
+
+static void mndmd_update_stats(struct dvb_frontend *fe, bool locked)
+{
+	struct dtv_frontend_properties *c = &fe->dtv_property_cache;
+	SINT16 power;
+	s32 cnr = -1;
+	u32 x, y;
+
+	c->strength.len = 1;
+	if (MxLWare603_API_ReqTunerRxPower(fe, &power) == MXL_SUCCESS) {
+		c->strength.stat[0].scale = FE_SCALE_DECIBEL;
+		c->strength.stat[0].svalue = power * 10;
+	} else {
+		c->strength.stat[0].scale = FE_SCALE_NOT_AVAILABLE;
+	}
+
+	if (locked &&
+	    !mndmd_read_usr16(fe, DMD_USR_CNMON1, &x) &&
+	    !mndmd_read_usr16(fe, DMD_USR_CNMON3, &y))
+		cnr = mndmd_calc_cnr(c->modulation == VSB_8, x, y);
+
+	c->cnr.len = 1;
+	if (cnr >= 0) {
+		c->cnr.stat[0].scale = FE_SCALE_DECIBEL;
+		c->cnr.stat[0].svalue = cnr;
+	} else {
+		c->cnr.stat[0].scale = FE_SCALE_NOT_AVAILABLE;
+	}
+}
+
 static int DMD_read_status(struct dvb_frontend *fe, enum fe_status *status)
 {
-	struct mndmd_state* state = fe->demodulator_priv;
-	struct dtv_frontend_properties *c = &fe->dtv_property_cache;
-	DMD_u32_t	lockstatus = 0;
 	DMD_u8_t	rd = 0;
-	DMD_u32_t	ifagc = 0, rfagc = 0;
-	DMD_u8_t	RF1, RF2, IF1, IF2;
-	DMD_u32_t  x,y,val;
-	DMD_I2C_Read(fe, DMD_BANK_MAIN(0) , DMD_MAIN_STSMON1 , &rd );
-	rd &= 1;
-	if( rd ) lockstatus = 1;
 
-	if (lockstatus) /* Receiver Lock */
+	DMD_I2C_Read(fe, DMD_BANK_MAIN(0) , DMD_MAIN_STSMON1 , &rd );
+
+	if (rd & 1) /* Receiver Lock */
 		*status = FE_HAS_SIGNAL|FE_HAS_CARRIER|FE_HAS_VITERBI|
 			  FE_HAS_SYNC|FE_HAS_LOCK;
 	else
 		*status = 0;
 
-
-
-	DMD_I2C_Read(fe, DMD_BANK_USR(0) , DMD_USR_RFAGCMON1 , &RF1 );
-	DMD_I2C_Read(fe, DMD_BANK_USR(0) , DMD_USR_RFAGCMON2 , &RF2 );
-	DMD_I2C_Read(fe, DMD_BANK_USR(0) , DMD_USR_IFAGCMON1 , &IF1 );
-	DMD_I2C_Read(fe, DMD_BANK_USR(0) , DMD_USR_IFAGCMON2 , &IF2 );
-	rfagc = RF1 * 256 + RF2;
-	ifagc = IF1 * 256 + IF2;
-
-	c->strength.len = 2;
-	c->strength.stat[0].scale = FE_SCALE_DECIBEL;
-	c->strength.stat[0].svalue = ((ifagc-801)*100/2537)*65535/100;
-
-	c->strength.stat[1].scale = FE_SCALE_RELATIVE;
-	c->strength.stat[1].uvalue = (ifagc-801)*100/2537;
-
-	DMD_I2C_Read(fe, DMD_BANK_USR(0) , DMD_USR_CNMON1 , &rd );
-	x = 0x100 * rd;
-	DMD_I2C_Read(fe, DMD_BANK_USR(0) , DMD_USR_CNMON2 , &rd );
-	x += rd;
-	DMD_I2C_Read(fe, DMD_BANK_USR(0) , DMD_USR_CNMON3 , &rd );
-	y = 0x100 * rd;
-	DMD_I2C_Read(fe, DMD_BANK_USR(0) , DMD_USR_CNMON4 , &rd );
-	y += rd;
-	if( c->modulation == VSB_8 )
-	{
-		//after EQ
-		val = 4634 - log10_easy( y );
-		
-	}
-	else
-	{
-		if( y != 0  )
-			val = log10_easy( (8*x) / y );
-		else
-			val = 0;
-
-	}
-	
-	c->cnr.len = 2;
-	c->cnr.stat[0].scale = FE_SCALE_DECIBEL;
-	c->cnr.stat[0].uvalue =  val%100;
-
-	c->cnr.stat[1].scale = FE_SCALE_RELATIVE;
-	c->cnr.stat[1].uvalue = (u16) (val/100) * 328;
-	if (c->cnr.stat[1].uvalue > 0xffff)
-		c->cnr.stat[1].uvalue = 0xffff;
+	mndmd_update_stats(fe, rd & 1);
 	return 0;
 }
 
@@ -3090,34 +3105,25 @@ static void DMD_release(struct dvb_frontend* fe)
 
 static int DMD_read_signal_strength(struct dvb_frontend* fe, u16* strength)
 {
-	/* Calculate Strength from SNR up to 35dB */
-	/* Even though the SNR can go higher than 35dB, there is some comfort */
-	/* factor in having a range of strong signals that can show at 100%   */
-
 	struct dtv_frontend_properties *p = &fe->dtv_property_cache;
-	int i=0;
+
+	/* -100 dBm to 0 dBm */
 	*strength = 0;
-	for (i=0; i < p->strength.len; i++)
-	{
-		if (p->strength.stat[i].scale == FE_SCALE_RELATIVE)
-			*strength = (u16)p->strength.stat[i].uvalue;
-		else if (p->strength.stat[i].scale == FE_SCALE_DECIBEL)
-			*strength = ((100000 + (s32)p->strength.stat[i].svalue)/1000) * 656;
-	}
+	if (p->strength.stat[0].scale == FE_SCALE_DECIBEL)
+		*strength = mndmd_scale(p->strength.stat[0].svalue, -100000, 0);
 
 	return 0;
-
 }
 
 static int DMD_read_snr(struct dvb_frontend* fe, u16* snr)
 {
 	struct dtv_frontend_properties *p = &fe->dtv_property_cache;
-	int i;
 
+	/* 0 dB to 35 dB.  Signals can be better, but 35 dB counts as perfect. */
 	*snr = 0;
-	for (i=0; i < p->cnr.len; i++)
-		if (p->cnr.stat[i].scale == FE_SCALE_RELATIVE)
-		  *snr = (u16)p->cnr.stat[i].uvalue;
+	if (p->cnr.stat[0].scale == FE_SCALE_DECIBEL)
+		*snr = mndmd_scale(p->cnr.stat[0].svalue, 0, 35000);
+
 	return 0;
 }
 
