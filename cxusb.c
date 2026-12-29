@@ -30,7 +30,6 @@
 
 #include "cxusb.h"
 
-#include "cx22702.h"
 #include "lgdt330x.h"
 #include "mt352.h"
 #include "mt352_priv.h"
@@ -47,17 +46,10 @@
 #include "si2157.h"
 #include "mn88436.h"
 
-/* debug */
-int dvb_usb_cxusb_debug;
-module_param_named(debug, dvb_usb_cxusb_debug, int, 0644);
-MODULE_PARM_DESC(debug, "set debugging level (see cxusb.h)."
-		 DVB_USB_DEBUG_STATUS);
-
 DVB_DEFINE_MOD_OPT_ADAPTER_NR(adapter_nr);
 
 enum cxusb_table_index {
 	MYGICA_A681,
-	MEDION_MD95700,
 	DVICO_BLUEBIRD_LG064F_COLD,
 	DVICO_BLUEBIRD_LG064F_WARM,
 	DVICO_BLUEBIRD_DUAL_1_COLD,
@@ -82,8 +74,8 @@ enum cxusb_table_index {
 
 static struct usb_device_id cxusb_table[];
 
-int cxusb_ctrl_msg(struct dvb_usb_device *d,
-		   u8 cmd, const u8 *wbuf, int wlen, u8 *rbuf, int rlen)
+static int cxusb_ctrl_msg(struct dvb_usb_device *d,
+			  u8 cmd, const u8 *wbuf, int wlen, u8 *rbuf, int rlen)
 {
 	struct cxusb_state *st = d->priv;
 	int ret;
@@ -110,25 +102,6 @@ int cxusb_ctrl_msg(struct dvb_usb_device *d,
 }
 
 /* GPIO */
-static void cxusb_gpio_tuner(struct dvb_usb_device *d, int onoff)
-{
-	struct cxusb_state *st = d->priv;
-	u8 o[2], i;
-
-	if (st->gpio_write_state[GPIO_TUNER] == onoff &&
-	    !st->gpio_write_refresh[GPIO_TUNER])
-		return;
-
-	o[0] = GPIO_TUNER;
-	o[1] = onoff;
-
-	if (!cxusb_ctrl_msg(d, CMD_GPIO_WRITE, o, 2, &i, 1) && i != 0x01)
-		dev_info(&d->udev->dev, "gpio_write failed.\n");
-
-	st->gpio_write_state[GPIO_TUNER] = onoff;
-	st->gpio_write_refresh[GPIO_TUNER] = false;
-}
-
 static int cxusb_bluebird_gpio_rw(struct dvb_usb_device *d, u8 changemask,
 				  u8 newval)
 {
@@ -188,16 +161,6 @@ static int cxusb_i2c_xfer(struct i2c_adapter *adap, struct i2c_msg msg[],
 		return -EAGAIN;
 
 	for (i = 0; i < num; i++) {
-		if (le16_to_cpu(d->udev->descriptor.idVendor) == USB_VID_MEDION)
-			switch (msg[i].addr) {
-			case 0x63:
-				cxusb_gpio_tuner(d, 0);
-				break;
-			default:
-				cxusb_gpio_tuner(d, 1);
-				break;
-			}
-
 		if (msg[i].flags & I2C_M_RD) {
 			/* read only */
 			u8 obuf[3], ibuf[MAX_XFER_SIZE];
@@ -293,7 +256,7 @@ static struct i2c_algorithm cxusb_i2c_algo = {
 	.functionality = cxusb_i2c_func,
 };
 
-static int _cxusb_power_ctrl(struct dvb_usb_device *d, int onoff)
+static int cxusb_power_ctrl(struct dvb_usb_device *d, int onoff)
 {
 	u8 b = 0;
 
@@ -303,35 +266,6 @@ static int _cxusb_power_ctrl(struct dvb_usb_device *d, int onoff)
 		return cxusb_ctrl_msg(d, CMD_POWER_ON, &b, 1, NULL, 0);
 	else
 		return cxusb_ctrl_msg(d, CMD_POWER_OFF, &b, 1, NULL, 0);
-}
-
-static int cxusb_power_ctrl(struct dvb_usb_device *d, int onoff)
-{
-	bool is_medion = d->props.devices[0].warm_ids[0] == &cxusb_table[MEDION_MD95700];
-	int ret;
-
-	if (is_medion && !onoff) {
-		struct cxusb_medion_dev *cxdev = d->priv;
-
-		mutex_lock(&cxdev->open_lock);
-
-		if (cxdev->open_type == CXUSB_OPEN_ANALOG) {
-			dev_info(&d->udev->dev, "preventing DVB core from setting power OFF while we are in analog mode\n");
-			ret = -EBUSY;
-			goto ret_unlock;
-		}
-	}
-
-	ret = _cxusb_power_ctrl(d, onoff);
-
-ret_unlock:
-	if (is_medion && !onoff) {
-		struct cxusb_medion_dev *cxdev = d->priv;
-
-		mutex_unlock(&cxdev->open_lock);
-	}
-
-	return ret;
 }
 
 static int cxusb_aver_power_ctrl(struct dvb_usb_device *d, int onoff)
@@ -420,25 +354,12 @@ static int cxusb_d680_dmb_power_ctrl(struct dvb_usb_device *d, int onoff)
 static int cxusb_streaming_ctrl(struct dvb_usb_adapter *adap, int onoff)
 {
 	struct dvb_usb_device *dvbdev = adap->dev;
-	bool is_medion = dvbdev->props.devices[0].warm_ids[0] ==
-		&cxusb_table[MEDION_MD95700];
 	u8 buf[2] = { 0x03, 0x00 };
-
-	if (is_medion && onoff) {
-		int ret;
-
-		ret = cxusb_medion_get(dvbdev, CXUSB_OPEN_DIGITAL);
-		if (ret != 0)
-			return ret;
-	}
 
 	if (onoff)
 		cxusb_ctrl_msg(dvbdev, CMD_STREAMING_ON, buf, 2, NULL, 0);
 	else
 		cxusb_ctrl_msg(dvbdev, CMD_STREAMING_OFF, NULL, 0, NULL, 0);
-
-	if (is_medion && !onoff)
-		cxusb_medion_put(dvbdev);
 
 	return 0;
 }
@@ -602,11 +523,6 @@ static int cxusb_mt352_demod_init(struct dvb_frontend *fe)
 	return 0;
 }
 
-static struct cx22702_config cxusb_cx22702_config = {
-	.demod_address = 0x63,
-	.output_mode = CX22702_PARALLEL_OUTPUT,
-};
-
 static struct lgdt330x_config cxusb_lgdt3303_config = {
 	.demod_chip    = LGDT3303,
 };
@@ -696,26 +612,6 @@ static struct max2165_config mygica_d689_max2165_cfg = {
 };
 
 /* Callbacks for DVB USB */
-static int cxusb_fmd1216me_tuner_attach(struct dvb_usb_adapter *adap)
-{
-	struct dvb_usb_device *dvbdev = adap->dev;
-	bool is_medion = dvbdev->props.devices[0].warm_ids[0] ==
-		&cxusb_table[MEDION_MD95700];
-
-	dvb_attach(simple_tuner_attach, adap->fe_adap[0].fe,
-		   &dvbdev->i2c_adap, 0x61,
-		   TUNER_PHILIPS_FMD1216ME_MK3);
-
-	if (is_medion && adap->fe_adap[0].fe)
-		/*
-		 * make sure that DVB core won't put to sleep (reset, really)
-		 * tuner when we might be open in analog mode
-		 */
-		adap->fe_adap[0].fe->ops.tuner_ops.sleep = NULL;
-
-	return 0;
-}
-
 static int cxusb_dee1601_tuner_attach(struct dvb_usb_adapter *adap)
 {
 	dvb_attach(dvb_pll_attach, adap->fe_adap[0].fe, 0x61,
@@ -817,107 +713,6 @@ static int cxusb_mygica_d689_tuner_attach(struct dvb_usb_adapter *adap)
 	fe = dvb_attach(max2165_attach, adap->fe_adap[0].fe,
 			&adap->dev->i2c_adap, &mygica_d689_max2165_cfg);
 	return (!fe) ? -EIO : 0;
-}
-
-static int cxusb_medion_fe_ts_bus_ctrl(struct dvb_frontend *fe, int acquire)
-{
-	struct dvb_usb_adapter *adap = fe->dvb->priv;
-	struct dvb_usb_device *dvbdev = adap->dev;
-
-	if (acquire)
-		return cxusb_medion_get(dvbdev, CXUSB_OPEN_DIGITAL);
-
-	cxusb_medion_put(dvbdev);
-
-	return 0;
-}
-
-static int cxusb_medion_set_mode(struct dvb_usb_device *dvbdev, bool digital)
-{
-	struct cxusb_state *st = dvbdev->priv;
-	int ret;
-	u8 b;
-	unsigned int i;
-
-	/*
-	 * switching mode while doing an I2C transaction often causes
-	 * the device to crash
-	 */
-	mutex_lock(&dvbdev->i2c_mutex);
-
-	if (digital) {
-		ret = usb_set_interface(dvbdev->udev, 0, 6);
-		if (ret != 0) {
-			dev_err(&dvbdev->udev->dev,
-				"digital interface selection failed (%d)\n",
-				ret);
-			goto ret_unlock;
-		}
-	} else {
-		ret = usb_set_interface(dvbdev->udev, 0, 1);
-		if (ret != 0) {
-			dev_err(&dvbdev->udev->dev,
-				"analog interface selection failed (%d)\n",
-				ret);
-			goto ret_unlock;
-		}
-	}
-
-	/* pipes need to be cleared after setting interface */
-	ret = usb_clear_halt(dvbdev->udev, usb_rcvbulkpipe(dvbdev->udev, 1));
-	if (ret != 0)
-		dev_warn(&dvbdev->udev->dev,
-			 "clear halt on IN pipe failed (%d)\n",
-			 ret);
-
-	ret = usb_clear_halt(dvbdev->udev, usb_sndbulkpipe(dvbdev->udev, 1));
-	if (ret != 0)
-		dev_warn(&dvbdev->udev->dev,
-			 "clear halt on OUT pipe failed (%d)\n",
-			 ret);
-
-	ret = cxusb_ctrl_msg(dvbdev, digital ? CMD_DIGITAL : CMD_ANALOG,
-			     NULL, 0, &b, 1);
-	if (ret != 0) {
-		dev_err(&dvbdev->udev->dev, "mode switch failed (%d)\n",
-			ret);
-		goto ret_unlock;
-	}
-
-	/* mode switch seems to reset GPIO states */
-	for (i = 0; i < ARRAY_SIZE(st->gpio_write_refresh); i++)
-		st->gpio_write_refresh[i] = true;
-
-ret_unlock:
-	mutex_unlock(&dvbdev->i2c_mutex);
-
-	return ret;
-}
-
-static int cxusb_cx22702_frontend_attach(struct dvb_usb_adapter *adap)
-{
-	struct dvb_usb_device *dvbdev = adap->dev;
-	bool is_medion = dvbdev->props.devices[0].warm_ids[0] ==
-		&cxusb_table[MEDION_MD95700];
-
-	if (is_medion) {
-		int ret;
-
-		ret = cxusb_medion_set_mode(dvbdev, true);
-		if (ret)
-			return ret;
-	}
-
-	adap->fe_adap[0].fe = dvb_attach(cx22702_attach, &cxusb_cx22702_config,
-					 &dvbdev->i2c_adap);
-	if (!adap->fe_adap[0].fe)
-		return -EIO;
-
-	if (is_medion)
-		adap->fe_adap[0].fe->ops.ts_bus_ctrl =
-			cxusb_medion_fe_ts_bus_ctrl;
-
-	return 0;
 }
 
 static int cxusb_lgdt3303_frontend_attach(struct dvb_usb_adapter *adap)
@@ -1445,106 +1240,7 @@ static int bluebird_patch_dvico_firmware_download(struct usb_device *udev,
 	return -EINVAL;
 }
 
-int cxusb_medion_get(struct dvb_usb_device *dvbdev,
-		     enum cxusb_open_type open_type)
-{
-	struct cxusb_medion_dev *cxdev = dvbdev->priv;
-	int ret = 0;
-
-	mutex_lock(&cxdev->open_lock);
-
-	if (WARN_ON((cxdev->open_type == CXUSB_OPEN_INIT ||
-		     cxdev->open_type == CXUSB_OPEN_NONE) &&
-		    cxdev->open_ctr != 0)) {
-		ret = -EINVAL;
-		goto ret_unlock;
-	}
-
-	if (cxdev->open_type == CXUSB_OPEN_INIT) {
-		ret = -EAGAIN;
-		goto ret_unlock;
-	}
-
-	if (cxdev->open_ctr == 0) {
-		if (cxdev->open_type != open_type) {
-			dev_info(&dvbdev->udev->dev, "will acquire and switch to %s\n",
-				 open_type == CXUSB_OPEN_ANALOG ?
-				 "analog" : "digital");
-
-			if (open_type == CXUSB_OPEN_ANALOG) {
-				ret = _cxusb_power_ctrl(dvbdev, 1);
-				if (ret != 0)
-					dev_warn(&dvbdev->udev->dev,
-						 "powerup for analog switch failed (%d)\n",
-						 ret);
-
-				ret = cxusb_medion_set_mode(dvbdev, false);
-				if (ret != 0)
-					goto ret_unlock;
-
-				ret = cxusb_medion_analog_init(dvbdev);
-				if (ret != 0)
-					goto ret_unlock;
-			} else { /* digital */
-				ret = _cxusb_power_ctrl(dvbdev, 1);
-				if (ret != 0)
-					dev_warn(&dvbdev->udev->dev,
-						 "powerup for digital switch failed (%d)\n",
-						 ret);
-
-				ret = cxusb_medion_set_mode(dvbdev, true);
-				if (ret != 0)
-					goto ret_unlock;
-			}
-
-			cxdev->open_type = open_type;
-		} else {
-			dev_info(&dvbdev->udev->dev, "reacquired idle %s\n",
-				 open_type == CXUSB_OPEN_ANALOG ?
-				 "analog" : "digital");
-		}
-
-		cxdev->open_ctr = 1;
-	} else if (cxdev->open_type == open_type) {
-		cxdev->open_ctr++;
-		dev_info(&dvbdev->udev->dev, "acquired %s\n",
-			 open_type == CXUSB_OPEN_ANALOG ? "analog" : "digital");
-	} else {
-		ret = -EBUSY;
-	}
-
-ret_unlock:
-	mutex_unlock(&cxdev->open_lock);
-
-	return ret;
-}
-
-void cxusb_medion_put(struct dvb_usb_device *dvbdev)
-{
-	struct cxusb_medion_dev *cxdev = dvbdev->priv;
-
-	mutex_lock(&cxdev->open_lock);
-
-	if (cxdev->open_type == CXUSB_OPEN_INIT) {
-		WARN_ON(cxdev->open_ctr != 0);
-		cxdev->open_type = CXUSB_OPEN_NONE;
-		goto unlock;
-	}
-
-	if (!WARN_ON(cxdev->open_ctr < 1)) {
-		cxdev->open_ctr--;
-
-		dev_info(&dvbdev->udev->dev, "release %s\n",
-			 cxdev->open_type == CXUSB_OPEN_ANALOG ?
-			 "analog" : "digital");
-	}
-
-unlock:
-	mutex_unlock(&cxdev->open_lock);
-}
-
 /* DVB USB Driver stuff */
-static struct dvb_usb_device_properties cxusb_medion_properties;
 static struct dvb_usb_device_properties cxusb_bluebird_lgh064f_properties;
 static struct dvb_usb_device_properties cxusb_bluebird_dee1601_properties;
 static struct dvb_usb_device_properties cxusb_bluebird_lgz201_properties;
@@ -1556,69 +1252,6 @@ static struct dvb_usb_device_properties cxusb_bluebird_nano2_needsfirmware_prope
 static struct dvb_usb_device_properties cxusb_aver_a868r_properties;
 static struct dvb_usb_device_properties cxusb_d680_dmb_properties;
 static struct dvb_usb_device_properties cxusb_mygica_a681_properties;
-
-static int cxusb_medion_priv_init(struct dvb_usb_device *dvbdev)
-{
-	struct cxusb_medion_dev *cxdev = dvbdev->priv;
-
-	cxdev->dvbdev = dvbdev;
-	cxdev->open_type = CXUSB_OPEN_INIT;
-	mutex_init(&cxdev->open_lock);
-
-	return 0;
-}
-
-static void cxusb_medion_priv_destroy(struct dvb_usb_device *dvbdev)
-{
-	struct cxusb_medion_dev *cxdev = dvbdev->priv;
-
-	mutex_destroy(&cxdev->open_lock);
-}
-
-static bool cxusb_medion_check_altsetting(struct usb_host_interface *as)
-{
-	unsigned int ctr;
-
-	for (ctr = 0; ctr < as->desc.bNumEndpoints; ctr++) {
-		if ((as->endpoint[ctr].desc.bEndpointAddress &
-		     USB_ENDPOINT_NUMBER_MASK) != 2)
-			continue;
-
-		if (as->endpoint[ctr].desc.bEndpointAddress & USB_DIR_IN &&
-		    ((as->endpoint[ctr].desc.bmAttributes &
-		      USB_ENDPOINT_XFERTYPE_MASK) == USB_ENDPOINT_XFER_ISOC))
-			return true;
-
-		break;
-	}
-
-	return false;
-}
-
-static bool cxusb_medion_check_intf(struct usb_interface *intf)
-{
-	unsigned int ctr;
-
-	if (intf->num_altsetting < 2) {
-		dev_err(intf->usb_dev, "no alternate interface");
-
-		return false;
-	}
-
-	for (ctr = 0; ctr < intf->num_altsetting; ctr++) {
-		if (intf->altsetting[ctr].desc.bAlternateSetting != 1)
-			continue;
-
-		if (cxusb_medion_check_altsetting(&intf->altsetting[ctr]))
-			return true;
-
-		break;
-	}
-
-	dev_err(intf->usb_dev, "no iso interface");
-
-	return false;
-}
 
 static int cxusb_probe(struct usb_interface *intf,
 		       const struct usb_device_id *id)
@@ -1656,53 +1289,6 @@ static struct usb_device_id cxusb_table[] = {
 };
 
 MODULE_DEVICE_TABLE(usb, cxusb_table);
-
-static struct dvb_usb_device_properties cxusb_medion_properties = {
-	.caps = DVB_USB_IS_AN_I2C_ADAPTER,
-
-	.usb_ctrl = CYPRESS_FX2,
-
-	.size_of_priv     = sizeof(struct cxusb_medion_dev),
-	.priv_init        = cxusb_medion_priv_init,
-	.priv_destroy     = cxusb_medion_priv_destroy,
-
-	.num_adapters = 1,
-	.adapter = {
-		{
-		.num_frontends = 1,
-		.fe = {{
-			.streaming_ctrl   = cxusb_streaming_ctrl,
-			.frontend_attach  = cxusb_cx22702_frontend_attach,
-			.tuner_attach     = cxusb_fmd1216me_tuner_attach,
-			/* parameter for the MPEG2-data transfer */
-					.stream = {
-						.type = USB_BULK,
-				.count = 5,
-				.endpoint = 0x02,
-				.u = {
-					.bulk = {
-						.buffersize = 8192,
-					}
-				}
-			},
-		} },
-		},
-	},
-	.power_ctrl       = cxusb_power_ctrl,
-
-	.i2c_algo         = &cxusb_i2c_algo,
-
-	.generic_bulk_ctrl_endpoint = 0x01,
-
-	.num_device_descs = 1,
-	.devices = {
-		{
-			"Medion MD95700 (MDUSBTV-HYBRID)",
-			{ NULL },
-			{ &cxusb_table[MEDION_MD95700], NULL },
-		},
-	}
-};
 
 static struct dvb_usb_device_properties cxusb_bluebird_lgh064f_properties = {
 	.caps = DVB_USB_IS_AN_I2C_ADAPTER,
