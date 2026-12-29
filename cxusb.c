@@ -1106,13 +1106,12 @@ static struct atbm8830_config mygica_d689_atbm8830_cfg = {
 	.agc_hold_loop = 0,
 };
 
-static int cxusb_mygica_a681_frontend_attach(struct dvb_usb_adapter *adap)
+/*
+ * Bring the bridge into a known state and reset the tuner.  The device must
+ * be powered on.  Used when the device is probed and again after a resume.
+ */
+static int cxusb_mygica_a681_hw_init(struct dvb_usb_device *d)
 {
-	struct dvb_usb_device *d = adap->dev;
-	static struct mndmd_config config = {
-		.tuner_address = 0x60,
-	};
-
 	/* Select required USB configuration */
 	if (usb_set_interface(d->udev, 0, 0) < 0)
 		err("set interface failed");
@@ -1139,6 +1138,21 @@ static int cxusb_mygica_a681_frontend_attach(struct dvb_usb_adapter *adap)
 		return -EIO;
 	}
 	msleep(100);
+
+	return 0;
+}
+
+static int cxusb_mygica_a681_frontend_attach(struct dvb_usb_adapter *adap)
+{
+	struct dvb_usb_device *d = adap->dev;
+	static struct mndmd_config config = {
+		.tuner_address = 0x60,
+	};
+	int ret;
+
+	ret = cxusb_mygica_a681_hw_init(d);
+	if (ret)
+		return ret;
 
 	/* Attach frontend */
 	/*
@@ -1281,6 +1295,90 @@ static void cxusb_disconnect(struct usb_interface *intf)
 	}
 
 	dvb_usb_device_exit(intf);
+}
+
+/*
+ * Without suspend and resume callbacks the USB core unbinds the driver when
+ * the system goes to sleep.  Unbinding waits for the frontend thread and for
+ * applications to let go of the device, but those are frozen by then, so the
+ * system would hang.
+ */
+static int cxusb_suspend(struct usb_interface *intf, pm_message_t message)
+{
+	struct dvb_usb_device *d = usb_get_intfdata(intf);
+	struct dvb_usb_adapter *adap;
+	struct usb_data_stream *stream;
+	struct cxusb_state *st;
+	int i;
+
+	if (!d)
+		return 0;
+
+	st = d->priv;
+	adap = &d->adapter[0];
+	stream = &adap->fe_adap[0].stream;
+
+	if (d->state & DVB_USB_STATE_REMOTE)
+		cancel_delayed_work_sync(&d->rc_query_work);
+
+	/* urbs_submitted is left alone, it tells cxusb_resume() what to do */
+	if (stream->urbs_submitted > 0) {
+		for (i = 0; i < stream->urbs_submitted; i++)
+			usb_kill_urb(stream->urb_list[i]);
+		cxusb_d680_dmb_streaming_ctrl(adap, 0);
+	}
+
+	/* the frontend is in use if it keeps the device powered */
+	if (adap->num_frontends_initialized > 0 && d->powered > 0) {
+		dvb_frontend_suspend(adap->fe_adap[0].fe);
+		st->fe_suspended = true;
+	}
+
+	return 0;
+}
+
+static int cxusb_resume(struct usb_interface *intf)
+{
+	struct dvb_usb_device *d = usb_get_intfdata(intf);
+	struct dvb_usb_adapter *adap;
+	struct usb_data_stream *stream;
+	struct cxusb_state *st;
+	int i, ret;
+
+	if (!d)
+		return 0;
+
+	st = d->priv;
+	adap = &d->adapter[0];
+	stream = &adap->fe_adap[0].stream;
+
+	/* the device may have lost power, so start over as in probe */
+	if (cxusb_d680_dmb_power_ctrl(d, 1) < 0 ||
+	    cxusb_mygica_a681_hw_init(d) < 0)
+		dev_err(&intf->dev, "could not set up the device after resume\n");
+
+	if (st->fe_suspended) {
+		/* powers up, initialises the demodulator and tunes again */
+		st->fe_suspended = false;
+		dvb_frontend_resume(adap->fe_adap[0].fe);
+	} else {
+		cxusb_d680_dmb_power_ctrl(d, 0);
+	}
+
+	if (stream->urbs_submitted > 0) {
+		ret = cxusb_d680_dmb_streaming_ctrl(adap, 1);
+		for (i = 0; !ret && i < stream->urbs_submitted; i++)
+			ret = usb_submit_urb(stream->urb_list[i], GFP_NOIO);
+		if (ret)
+			dev_err(&intf->dev, "could not restart streaming after resume (%d)\n",
+				ret);
+	}
+
+	if (d->state & DVB_USB_STATE_REMOTE)
+		schedule_delayed_work(&d->rc_query_work,
+				      msecs_to_jiffies(d->props.rc.core.rc_interval));
+
+	return 0;
 }
 
 static struct usb_device_id cxusb_table[] = {
@@ -1918,6 +2016,9 @@ static struct usb_driver cxusb_driver = {
 	.name		= "mygica_a681",
 	.probe		= cxusb_probe,
 	.disconnect     = cxusb_disconnect,
+	.suspend	= cxusb_suspend,
+	.resume		= cxusb_resume,
+	.reset_resume	= cxusb_resume,
 	.id_table	= cxusb_table,
 };
 

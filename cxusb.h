@@ -44,6 +44,9 @@ struct cxusb_state {
 	u8 last_lock;
 	int (*fe_read_status)(struct dvb_frontend *fe,
 			      enum fe_status *status);
+
+	/* the frontend was in use when the system went to sleep */
+	bool fe_suspended;
 };
 
 #endif
