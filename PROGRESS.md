@@ -23,12 +23,14 @@ A DKMS package that brings the MyGica / Geniatech A681 USB TV tuner (USB ID 1f4d
 - [ ] Tagged release (version is 0.1.0 in `dkms.conf`, the repo has no tags)
 
 ## Recent activity
+- 2026-12-29: Fixes from a code review: builds on kernels with analog cxusb support enabled (Ubuntu and others), no longer hangs on suspend while in use or crashes when an application closes the tuner after it was unplugged, reports signal strength and SNR in the right units, and the installer copies only the driver files. Checked with an emulated tuner on Ubuntu kernels 6.8 and 7.0, not on a real one.
 - 2026-09-30: Take a module reference for the linked-in demodulator on attach, which fixes device nodes failing and a kernel crash after unplugging (4c933ca).
 - 2026-09-30: README update (b9f6bfb).
 - 2026-08-10: Five README updates, including the tested platforms table.
 - 2026-06-25: Initial commit, license added, firmware install script removed (3743b88, d0ce6d4, 2193fdf).
 
 ## Next up
+- Try suspend, unplugging while watching, and the signal readings on a real tuner.
 - Retest the September unplug fix on the Raspberry Pi platforms and note the result in the README.
 - Test clear QAM on a cable feed and record it.
 - Tag the current state as a release and bump the version past 0.1.0.
